@@ -11,12 +11,15 @@ cron.schedule("* * * * *", async () => {
     console.log("Checking reminders...");
 
     const [rows] = await db.execute(`
-      SELECT 
-        b.id,
-        b.startTime,
-        u.email,
-        u.fullName,
-        c.name
+     SELECT 
+     b.id,
+     b.startTime,
+     b.course,
+     b.labTopic,
+     b.rack,
+     u.email,
+     u.fullName,
+     c.name
       FROM bookings b
       JOIN users u ON u.id = b.userId
       JOIN courses c ON c.id = b.courseId
@@ -34,24 +37,38 @@ cron.schedule("* * * * *", async () => {
 
     for (const r of rows) {
 
-      console.log("Sending reminder to:", r.email);
+    const isDataCenter = r.course === "dc-scheduler";
+    const resourceLabel = isDataCenter
+    ? `Lab: ${r.labTopic || "Data Center Lab"}`
+    : `Rack: ${r.rack}`;
 
-      await sendMail({
-        to: r.email,
-        subject: "Lab Starting in 20 Minutes",
-        html: `
-          <h2>Hello ${r.fullName}</h2>
+    console.log("Sending reminder to:", r.email);
 
-          <p>Your lab starts in 20 minutes.</p>
+    await sendMail({
+    to: r.email,
+    subject: "Lab Starting in 20 Minutes",
+    html: `
+    <h2>Hello ${r.fullName}</h2>
 
-          <p>
-            <b>Course:</b> ${r.name}
-          </p>
+     <p>Your lab starts in 20 minutes.</p>
 
-          <p>
-            <b>Start Time:</b> ${r.startTime}
-          </p>
-        `
+     <p>
+      <b>Course:</b> ${r.name}
+     </p>
+
+     <p>
+     <b>${isDataCenter ? "Lab" : "Rack"}:</b>
+     ${isDataCenter ? (r.labTopic || "Data Center Lab") : `Rack ${r.rack}`}
+      </p>
+
+     <p>
+     <b>Start Time:</b> ${r.startTime}
+     </p>
+
+     <p>
+     <b>Booking ID:</b> ${r.id}
+     </p>
+    `
       });
 
       await db.execute(

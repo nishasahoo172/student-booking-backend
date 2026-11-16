@@ -122,6 +122,7 @@ router.get("/bookings", async (req, res) => {
         b.id,
         u.email AS userEmail,
         b.course,
+        b.labTopic,
         b.rack,
         b.startTime,
         b.endTime,
@@ -131,6 +132,7 @@ router.get("/bookings", async (req, res) => {
       JOIN users u ON u.id = b.userId
       ORDER BY b.startTime DESC`
     );
+
     res.json(rows);
   } catch (err) {
     console.error("admin bookings error:", err);

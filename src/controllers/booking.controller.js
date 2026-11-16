@@ -1,5 +1,11 @@
 import db from "../config/db.js";
 import { sendMail } from "../services/mailer.js";
+
+const DC_LAB_RACK_MAP = {
+  ACI: "1",
+  NDFC: "2",
+  UCS: "3",
+};
 // router.get("/available-slots", requireAuth, getAvailableSlots);
 /* =========================
    HELPERS
@@ -63,12 +69,39 @@ export async function createBooking(req, res) {
 
   try {
     const userId = req.user.id;
-    const { vendor, course, rack, startISO, lengthMinutes, phone } = req.body;
+   const {
+  vendor,
+  course,
+  rack,
+  labTopic,
+  startISO,
+  lengthMinutes,
+  phone,
+} = req.body;
+
+const isDataCenter = course === "dc-scheduler";
+
+const normalizedLabTopic = isDataCenter
+  ? String(labTopic || "").trim().toUpperCase()
+  : null;
+
+let effectiveRack = rack;
+
+if (isDataCenter) {
+  if (!normalizedLabTopic || !DC_LAB_RACK_MAP[normalizedLabTopic]) {
+    return res.status(400).json({
+      code: "INVALID_LAB",
+      message: "Please select a valid Data Center lab.",
+    });
+  }
+
+  effectiveRack = DC_LAB_RACK_MAP[normalizedLabTopic];
+}
 
     // =========================
     // VALIDATION
     // =========================
-    if (!vendor || !course || !rack || !startISO || !lengthMinutes) {
+   if (!vendor || !course || !effectiveRack || !startISO || !lengthMinutes) {
       return res.status(400).json({
         code: "INVALID_INPUT",
         message: "Please complete all required booking details."
@@ -198,8 +231,20 @@ const end =
     // =========================
     // SLOT COLLISION CHECK
     // =========================
+
+  await conn.beginTransaction();
+   await conn.execute(
+  `
+  SELECT id
+  FROM courses
+  WHERE id = ?
+  FOR UPDATE
+  `,
+  [courseRow.id]
+);
+
 console.log("========== NEW BOOKING ==========");
-console.log("RACK:", rack);
+console.log("RACK:", effectiveRack);
 console.log("VENDOR:", vendor);
 console.log("COURSE:", course);
 console.log("START:", start);
@@ -212,50 +257,67 @@ console.log("END:", end);
   WHERE rack = ?
   AND vendor = ?
   AND course = ?
-  AND status = 'RESERVED'
+ AND status IN ('RESERVED','ACTIVE')
   AND startTime < ?
   AND endTime > ?
   `,
-  [
-    rack,
-    vendor,
-    course,
-    end,
-    start
-  ]
+ [
+  effectiveRack,
+  vendor,
+  course,
+  end,
+  start
+]
 );
 
 console.log("CONFLICT COUNT:", conflict.count);
 console.log("=================================");
 
 if (conflict.count > 0) {
+  await conn.rollback();
+
   return res.status(409).json({
     code: "SLOT_UNAVAILABLE",
     message:
-      "This rack is unavailable for the selected timing. Please choose another available slot."
+      isDataCenter
+        ? `The ${normalizedLabTopic} lab is unavailable for the selected timing. Please choose another lab or time.`
+        : "This rack is unavailable for the selected timing. Please choose another available slot."
   });
 }
 
     // =========================
     // TRANSACTION
     // =========================
-    await conn.beginTransaction();
 
-    const [ins] = await conn.execute(
-      `INSERT INTO bookings
-       (userId, courseId, vendor, course, rack, startTime, endTime, status, creditsUsed)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 'RESERVED', ?)`,
-      [
-        userId,
-        courseRow.id,
-        vendor,
-        course,
-        rack,
-        start,
-        end,
-        creditsNeeded
-      ]
-    );
+
+
+  const [ins] = await conn.execute(
+  `INSERT INTO bookings
+   (
+     userId,
+     courseId,
+     vendor,
+     course,
+     labTopic,
+     rack,
+     startTime,
+     endTime,
+     status,
+     creditsUsed
+   )
+   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'RESERVED', ?)`,
+  [
+    userId,
+    courseRow.id,
+    vendor,
+    course,
+    isDataCenter ? normalizedLabTopic : null,
+    effectiveRack,
+    start,
+    end,
+    creditsNeeded
+  ]
+);
 
   let creditsToDeduct = creditsNeeded;
 
@@ -402,96 +464,131 @@ export async function upcomingBooking(req, res) {
   try {
     const userId = req.user.id;
 
-    const { vendor, course } = req.query;
+    const { vendor, course, labTopic } = req.query;
+
+    const isDataCenter = course === "dc-scheduler";
+
+    let normalizedLabTopic = null;
+    let rackFilter = "";
+    const params = [userId, vendor, course];
+
+    // =========================
+    // DATA CENTER LAB FILTER
+    // =========================
+    if (isDataCenter && labTopic) {
+      normalizedLabTopic = String(labTopic)
+        .trim()
+        .toUpperCase();
+
+      if (!DC_LAB_RACK_MAP[normalizedLabTopic]) {
+        return res.status(400).json({
+          message: "Invalid Data Center lab."
+        });
+      }
+
+      rackFilter = "AND rack = ?";
+      params.push(
+        DC_LAB_RACK_MAP[normalizedLabTopic]
+      );
+    }
 
     const [rows] = await db.execute(
-  `
-  SELECT
-    id,
-    vendor,
-    course,
-    rack,
-    startTime,
-    endTime,
-    status
-  FROM bookings
-  WHERE userId = ?
-    AND vendor = ?
-    AND course = ?
-    AND status = 'RESERVED'
-    AND endTime > NOW()
-  ORDER BY startTime ASC
-  LIMIT 1
-  `,
-  [
-    userId,
-    vendor,
-    course,
-  ]
-  );
+      `
+      SELECT
+        id,
+        vendor,
+        course,
+        labTopic,
+        rack,
+        startTime,
+        endTime,
+        status
+      FROM bookings
+      WHERE userId = ?
+        AND vendor = ?
+        AND course = ?
+        ${rackFilter}
+        AND status = 'RESERVED'
+        AND endTime > NOW()
+      ORDER BY startTime ASC
+      LIMIT 1
+      `,
+      params
+    );
 
     if (rows.length === 0) {
       return res.json(null);
     }
 
-   const booking = rows[0];
+    const booking = rows[0];
 
+    const start = new Date(booking.startTime);
+    const end = new Date(booking.endTime);
 
-const start = new Date(booking.startTime);
-const end = new Date(booking.endTime);
-// Duration
-const durationHours = Math.round(
-  (end - start) / (1000 * 60 * 60)
-);
+    const durationHours = Math.round(
+      (end - start) / (1000 * 60 * 60)
+    );
 
-// Friendly Date
-const dateLabel = start.toLocaleDateString("en-IN", {
-  weekday: "long",
-  day: "numeric",
-  month: "short",
-  year: "numeric",
-});
+    const dateLabel = start.toLocaleDateString(
+      "en-IN",
+      {
+        weekday: "long",
+        day: "numeric",
+        month: "short",
+        year: "numeric",
+      }
+    );
 
-// Friendly Time
-const timeLabel =
-  `${start.toLocaleTimeString("en-IN", {
-    hour: "numeric",
-    minute: "2-digit",
-    hour12: true
-  })} - ${end.toLocaleTimeString("en-IN", {
-    hour: "numeric",
-    minute: "2-digit",
-    hour12: true
-  })}`;
+    const timeLabel =
+      `${start.toLocaleTimeString("en-IN", {
+        hour: "numeric",
+        minute: "2-digit",
+        hour12: true,
+      })} - ${end.toLocaleTimeString("en-IN", {
+        hour: "numeric",
+        minute: "2-digit",
+        hour12: true,
+      })}`;
 
-// Course Display Name
- const courseMap = {
-  "security-scheduler": "CCIE Security",
-  "dc-scheduler": "CCIE Data Center",
-  "ei-scheduler": "CCIE Enterprise Infrastructure",
-  };
+    const courseMap = {
+      "security-scheduler": "CCIE Security",
+      "dc-scheduler": "CCIE Data Center",
+      "ei-scheduler": "CCIE Enterprise Infrastructure",
+    };
 
-   return res.json({
-  ...booking,
+    return res.json({
+      ...booking,
 
-  courseTitle:
-    courseMap[booking.course] || booking.course,
+      courseTitle:
+        courseMap[booking.course] ||
+        booking.course,
 
-  rackLabel: `Rack ${booking.rack}`,
+      labLabel:
+        booking.course === "dc-scheduler"
+          ? booking.labTopic
+          : null,
 
-  durationLabel: `${durationHours} Hours`,
+      rackLabel:
+        booking.course === "dc-scheduler"
+          ? null
+          : `Rack ${booking.rack}`,
 
-  dateLabel,
+      durationLabel: `${durationHours} Hours`,
 
-  timeLabel,
-  });
+      dateLabel,
 
+      timeLabel,
+    });
 
   } catch (err) {
-    console.error("upcomingBooking error:", err);
+    console.error(
+      "upcomingBooking error:",
+      err
+    );
 
     return res.status(500).json({
-      message: "Unable to load upcoming booking."
+      message:
+        "Unable to load upcoming booking."
     });
   }
 }
@@ -625,13 +722,16 @@ export async function getAvailableSlots(req, res) {
        const [[currentBooking]] = await db.execute(
       `
      SELECT
-        startTime,
-        endTime
+     course,
+     labTopic,
+     rack,
+     startTime,
+     endTime
      FROM bookings
      WHERE id = ?
-      AND status = 'RESERVED'
-     `,
-     [bookingId]
+     AND status IN ('RESERVED','ACTIVE')
+    `,
+    [bookingId]
     );
 
     if (!currentBooking) {
@@ -639,6 +739,33 @@ export async function getAvailableSlots(req, res) {
         message: "Booking not found."
      });
      }
+
+
+    const isDataCenter =
+    currentBooking.course === "dc-scheduler";
+
+   let effectiveRack = rack;
+
+   if (isDataCenter) {
+   const bookingLabTopic = String(
+    currentBooking.labTopic || ""
+   )
+    .trim()
+    .toUpperCase();
+
+   if (
+    !bookingLabTopic ||
+    !DC_LAB_RACK_MAP[bookingLabTopic]
+   ) {
+    return res.status(400).json({
+      message:
+        "This Data Center booking does not have a valid lab assignment."
+    });
+   }
+
+   effectiveRack =
+    DC_LAB_RACK_MAP[bookingLabTopic];
+   }
 
      // =========================
     // Calculate Booking Duration
@@ -668,13 +795,13 @@ export async function getAvailableSlots(req, res) {
          AND DATE(startTime) = ?
           ORDER BY startTime ASC
           `,
-          [
-        vendor,
-        course,
-        rack,
-        bookingId,
-        date
-         ]
+         [
+       vendor,
+       course,
+       effectiveRack,
+       bookingId,
+       date
+        ]
         );
 
        // =========================
@@ -768,7 +895,7 @@ export async function rescheduleBooking(req, res) {
       FROM bookings
       WHERE id = ?
       AND userId = ?
-      AND status = 'RESERVED'
+      AND status IN ('RESERVED','ACTIVE')
       `,
       [id, userId]
     );
@@ -778,6 +905,32 @@ export async function rescheduleBooking(req, res) {
         message: "Booking not found."
       });
     }
+
+ const isDataCenter =
+  booking.course === "dc-scheduler";
+
+let effectiveRack = rack;
+
+if (isDataCenter) {
+  const bookingLabTopic = String(
+    booking.labTopic || ""
+  )
+    .trim()
+    .toUpperCase();
+
+  if (
+    !bookingLabTopic ||
+    !DC_LAB_RACK_MAP[bookingLabTopic]
+  ) {
+    return res.status(400).json({
+      message:
+        "This Data Center booking does not have a valid lab assignment."
+    });
+  }
+
+  effectiveRack =
+    DC_LAB_RACK_MAP[bookingLabTopic];
+}
 
     // Check conflict (ignore current booking)
      const [conflicts] = await db.execute(
@@ -797,13 +950,13 @@ export async function rescheduleBooking(req, res) {
     AND endTime > ?
   `,
   [
-    rack,
-    booking.vendor,
-    booking.course,
-    id,
-    endTime,
-    startTime
-  ]
+  effectiveRack,
+  booking.vendor,
+  booking.course,
+  id,
+  endTime,
+  startTime
+]
 );
 
 console.log(conflicts);
