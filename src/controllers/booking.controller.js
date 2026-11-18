@@ -509,7 +509,11 @@ export async function upcomingBooking(req, res) {
         AND course = ?
         ${rackFilter}
         AND status = 'RESERVED'
-        AND endTime > NOW()
+       AND endTime > CONVERT_TZ(
+        UTC_TIMESTAMP(),
+       '+00:00',
+       '+05:30'
+        )
       ORDER BY startTime ASC
       LIMIT 1
       `,
