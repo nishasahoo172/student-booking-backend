@@ -156,7 +156,7 @@ sendMail({
   console.error("Admin mail error:", err);
 });
 
-    res.json({ message: "Registered. Awaiting admin approval." });
+
   } catch (e) {
     console.error(e);
     res.status(500).json({ message: "Server error" });

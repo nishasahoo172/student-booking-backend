@@ -2,7 +2,7 @@ import { Router } from "express";
 import { sendMail } from "../services/mailer.js";
 import { setUserStatusByEmail, findUserByEmail } from "../models/User.js";
 import db from "../config/db.js";
-
+import { requireAuth, requireAdmin } from "../middleware/auth.middleware.js";
 const router = Router();
 
 /**
@@ -118,25 +118,408 @@ router.get("/users", async (req, res) => {
 router.get("/bookings", async (req, res) => {
   try {
     const [rows] = await db.execute(
-      `SELECT 
+      `
+      SELECT
         b.id,
+        b.userId,
+        u.fullName AS studentName,
         u.email AS userEmail,
+
         b.course,
         b.labTopic,
         b.rack,
+
         b.startTime,
         b.endTime,
+
         b.creditsUsed,
-        b.status
+        b.status,
+
+        bc.cancelledBy,
+        bc.creditsRestored,
+        bc.reason AS cancellationReason,
+        bc.createdAt AS cancelledAt
+
       FROM bookings b
-      JOIN users u ON u.id = b.userId
-      ORDER BY b.startTime DESC`
+
+      JOIN users u
+        ON u.id = b.userId
+
+      LEFT JOIN booking_cancellations bc
+        ON bc.bookingId = b.id
+
+      ORDER BY b.startTime DESC
+      `
     );
 
     res.json(rows);
+
   } catch (err) {
-    console.error("admin bookings error:", err);
-    res.status(500).json({ message: "Failed to load bookings" });
+    console.error(
+      "admin bookings error:",
+      err
+    );
+
+    res.status(500).json({
+      message:
+        "Failed to load bookings"
+    });
+  }
+});
+/**
+ * =========================================
+ * ADMIN: CANCEL BOOKING
+ * PATCH /api/admin/bookings/:id/cancel
+ * =========================================
+ */
+router.patch("/bookings/:id/cancel", requireAuth, requireAdmin, async (req, res) => {
+  const conn = await db.getConnection();
+
+  try {
+    const { id } = req.params;
+
+    const reason =
+      String(req.body?.reason || "")
+        .trim()
+        .slice(0, 255) || null;
+
+    await conn.query(
+      "SET time_zone = '+05:30'"
+    );
+
+    await conn.beginTransaction();
+
+    // =========================
+    // LOCK BOOKING
+    // =========================
+    const [[booking]] = await conn.execute(
+      `
+      SELECT
+        id,
+        userId,
+        course,
+        labTopic,
+        rack,
+        startTime,
+        endTime,
+        status,
+        creditsUsed
+      FROM bookings
+      WHERE id = ?
+      FOR UPDATE
+      `,
+      [id]
+    );
+
+    if (!booking) {
+      await conn.rollback();
+
+      return res.status(404).json({
+        code: "BOOKING_NOT_FOUND",
+        message: "Booking not found."
+      });
+    }
+
+    // =========================
+    // ALREADY CANCELLED
+    // =========================
+    if (booking.status === "CANCELLED") {
+      await conn.rollback();
+
+      return res.status(409).json({
+        code: "ALREADY_CANCELLED",
+        message:
+          "This booking has already been cancelled."
+      });
+    }
+
+    if (
+      !["RESERVED", "ACTIVE"].includes(
+        booking.status
+      )
+    ) {
+      await conn.rollback();
+
+      return res.status(400).json({
+        code: "BOOKING_NOT_CANCELLABLE",
+        message:
+          "This booking cannot be cancelled."
+      });
+    }
+
+    const studentId =
+      Number(booking.userId);
+
+    // =========================
+    // ADMIN HAS NO STUDENT
+    // 12H / 24H CUTOFF
+    // =========================
+    // Admin may cancel an active booking
+    // when operationally required.
+
+    // =========================
+    // LOCK CREDIT ALLOCATIONS
+    // =========================
+    const [allocations] =
+      await conn.execute(
+        `
+        SELECT
+          id,
+          bookingId,
+          creditPackageId,
+          creditsUsed,
+          refundedCredits
+        FROM booking_credit_allocations
+        WHERE bookingId = ?
+        FOR UPDATE
+        `,
+        [booking.id]
+      );
+
+    // =========================
+    // LEGACY BOOKING
+    // Do not guess refund package
+    // =========================
+    if (allocations.length === 0) {
+      await conn.rollback();
+
+      return res.status(409).json({
+        code: "LEGACY_BOOKING_REFUND_REQUIRED",
+        message:
+          "This booking was created before automatic refund tracking was enabled. Please review the student's credits manually before cancelling."
+      });
+    }
+
+    // =========================
+    // VERIFY REFUND
+    // =========================
+    const totalRefundable =
+      allocations.reduce(
+        (total, allocation) =>
+          total +
+          (
+            Number(allocation.creditsUsed) -
+            Number(allocation.refundedCredits || 0)
+          ),
+        0
+      );
+
+    const expectedCredits =
+      Number(booking.creditsUsed || 0);
+
+    if (totalRefundable <= 0) {
+      await conn.rollback();
+
+      return res.status(409).json({
+        code: "CREDITS_ALREADY_REFUNDED",
+        message:
+          "Credits for this booking have already been restored."
+      });
+    }
+
+    if (
+      totalRefundable !== expectedCredits
+    ) {
+      await conn.rollback();
+
+      return res.status(409).json({
+        code: "CREDIT_ALLOCATION_MISMATCH",
+        message:
+          "Credit allocation does not match this booking. Please review it before cancelling."
+      });
+    }
+
+    // =========================
+    // RESTORE EXACT PACKAGES
+    // =========================
+    let totalRestored = 0;
+
+    for (const allocation of allocations) {
+      const creditsToRestore =
+        Number(allocation.creditsUsed) -
+        Number(
+          allocation.refundedCredits || 0
+        );
+
+      if (creditsToRestore <= 0) {
+        continue;
+      }
+
+      const [refundResult] =
+        await conn.execute(
+          `
+          UPDATE credit_packages
+          SET remainingCredits =
+              remainingCredits + ?
+          WHERE id = ?
+            AND userId = ?
+            AND remainingCredits + ?
+                <= originalCredits
+          `,
+          [
+            creditsToRestore,
+            allocation.creditPackageId,
+            studentId,
+            creditsToRestore
+          ]
+        );
+
+      if (
+        refundResult.affectedRows !== 1
+      ) {
+        throw new Error(
+          `Unable to restore credit package ${allocation.creditPackageId}.`
+        );
+      }
+
+      await conn.execute(
+        `
+        UPDATE booking_credit_allocations
+        SET refundedCredits = creditsUsed,
+            refundedAt = NOW()
+        WHERE id = ?
+          AND refundedCredits < creditsUsed
+        `,
+        [allocation.id]
+      );
+
+      totalRestored +=
+        creditsToRestore;
+    }
+
+    if (
+      totalRestored !== expectedCredits
+    ) {
+      throw new Error(
+        "Credit restoration total does not match booking credits."
+      );
+    }
+
+    // =========================
+    // CREDIT LEDGER REFUND
+    // =========================
+    await conn.execute(
+      `
+      INSERT INTO credit_ledger
+      (
+        userId,
+        bookingId,
+        delta,
+        reason
+      )
+      VALUES (?, ?, ?, ?)
+      `,
+      [
+        studentId,
+        booking.id,
+        totalRestored,
+        "Booking cancellation refund - Admin"
+      ]
+    );
+
+    // =========================
+    // CANCELLATION AUDIT
+    // =========================
+    await conn.execute(
+      `
+      INSERT INTO booking_cancellations
+      (
+        bookingId,
+        userId,
+        cancelledBy,
+        creditsRestored,
+        reason
+      )
+      VALUES (?, ?, ?, ?, ?)
+      `,
+      [
+        booking.id,
+        studentId,
+        "Admin",
+        totalRestored,
+        reason
+      ]
+    );
+
+    // =========================
+    // MARK CANCELLED
+    // =========================
+    const [cancelResult] =
+      await conn.execute(
+        `
+        UPDATE bookings
+        SET status = 'CANCELLED'
+        WHERE id = ?
+          AND status IN (
+            'RESERVED',
+            'ACTIVE'
+          )
+        `,
+        [booking.id]
+      );
+
+    if (
+      cancelResult.affectedRows !== 1
+    ) {
+      throw new Error(
+        "Booking cancellation status update failed."
+      );
+    }
+
+    // =========================
+    // SYNC STUDENT CREDIT BALANCE
+    // =========================
+    await conn.execute(
+      `
+      UPDATE users
+      SET credits =
+      (
+        SELECT COALESCE(
+          SUM(remainingCredits),
+          0
+        )
+        FROM credit_packages
+        WHERE userId = ?
+          AND expiryDate > NOW()
+      )
+      WHERE id = ?
+      `,
+      [
+        studentId,
+        studentId
+      ]
+    );
+
+    await conn.commit();
+
+    return res.json({
+      message:
+        "Booking cancelled successfully by admin.",
+      status: "CANCELLED",
+      creditsRestored:
+        totalRestored
+    });
+
+  } catch (err) {
+    try {
+      await conn.rollback();
+    } catch {
+      // Ignore rollback error
+    }
+
+    console.error(
+      "admin cancel booking error:",
+      err
+    );
+
+    return res.status(500).json({
+      code: "ADMIN_CANCELLATION_FAILED",
+      message:
+        "Unable to cancel this booking safely."
+    });
+
+  } finally {
+    conn.release();
   }
 });
 
@@ -331,10 +714,28 @@ await db.execute(
   ]
 );
 
-    res.json({
-      success: true,
-      message: "Credits added"
-    });
+// Sync users.credits with active credit packages
+await db.execute(
+  `
+  UPDATE users
+  SET credits = (
+    SELECT COALESCE(
+      SUM(remainingCredits),
+      0
+    )
+    FROM credit_packages
+    WHERE userId = ?
+      AND expiryDate > NOW()
+  )
+  WHERE id = ?
+  `,
+  [id, id]
+);
+
+res.json({
+  success: true,
+  message: "Credits added"
+});
 
   } catch (err) {
     console.error(err);

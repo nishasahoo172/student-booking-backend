@@ -8,7 +8,8 @@ import {
   creditHistory,
   buyCredits,
   getAvailableSlots,
-  rescheduleBooking
+  rescheduleBooking,
+  cancelBooking
 } from "../controllers/booking.controller.js";
 
 import { requireAuth } from "../middleware/auth.middleware.js";
@@ -31,5 +32,7 @@ router.get("/available-slots", requireAuth, getAvailableSlots);
 
 // Reschedule booking API
 router.patch("/:id/reschedule", requireAuth, rescheduleBooking);
+
+router.patch("/:id/cancel", requireAuth, cancelBooking);
 
 export default router;

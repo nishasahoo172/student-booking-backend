@@ -80,10 +80,12 @@ export async function createBooking(req, res) {
 } = req.body;
 
 const isDataCenter = course === "dc-scheduler";
+const isSecurity = course === "security-scheduler";
 
-const normalizedLabTopic = isDataCenter
-  ? String(labTopic || "").trim().toUpperCase()
-  : null;
+const normalizedLabTopic =
+  isDataCenter || isSecurity
+    ? String(labTopic || "").trim().toUpperCase()
+    : null;
 
 let effectiveRack = rack;
 
@@ -96,6 +98,19 @@ if (isDataCenter) {
   }
 
   effectiveRack = DC_LAB_RACK_MAP[normalizedLabTopic];
+}
+
+if (isSecurity) {
+  if (!["SECURITY_EXAM", "ISE"].includes(normalizedLabTopic)) {
+    return res.status(400).json({
+      code: "INVALID_SECURITY_LAB",
+      message: "Please select a valid CCIE Security lab.",
+    });
+  }
+
+  if (normalizedLabTopic === "ISE") {
+    effectiveRack = "1";
+  }
 }
 
     // =========================
@@ -153,11 +168,12 @@ if (allowedCourses.length === 0) {
     // =========================   
     // FIXED SLAB PRICING POLICY
     // =========================
-    const PRICING_RULES = {
-      180: 30, // 3 hours
-      240: 30, // 4 hours
-      480: 60  // 8 hours
-    };
+   const PRICING_RULES = {
+  120: 20, // 2 hours - ISE
+  180: 30, // 3 hours
+  240: 30, // 4 hours
+  480: 60  // 8 hours
+};
 
     const creditsNeeded = PRICING_RULES[lengthMinutes];
     if (!creditsNeeded) {
@@ -167,6 +183,27 @@ if (allowedCourses.length === 0) {
       });
     }
 
+    // =========================
+// SECURITY FIXED DURATION RULES
+// =========================
+
+if (isSecurity && normalizedLabTopic === "SECURITY_EXAM") {
+  if (Number(lengthMinutes) !== 240) {
+    return res.status(400).json({
+      code: "INVALID_SECURITY_DURATION",
+      message: "CCIE Security Exam Lab bookings must be exactly 4 hours."
+    });
+  }
+}
+
+if (isSecurity && normalizedLabTopic === "ISE") {
+  if (Number(lengthMinutes) !== 120) {
+    return res.status(400).json({
+      code: "INVALID_ISE_DURATION",
+      message: "ISE Lab bookings must be exactly 2 hours."
+    });
+  }
+}
 
 
     const availableCredits = await getUserCredits(userId);
@@ -186,23 +223,82 @@ if (allowedCourses.length === 0) {
 // 36 HOUR ADVANCE RULE
 // =========================
 
+// =========================
+// ADVANCE BOOKING RULE
+// Security / ISE = 24 hours
+// Other courses = 36 hours
+// =========================
+
 const startDate = new Date(startISO);
 
-const minimumBookingTime =
-  new Date(
-    Date.now() +
-    (36 * 60 * 60 * 1000)
-  );
+const advanceBookingHours =
+  isSecurity ? 24 : 36;
+
+const minimumBookingTime = new Date(
+  Date.now() +
+  (advanceBookingHours * 60 * 60 * 1000)
+);
 
 if (startDate < minimumBookingTime) {
-
   return res.status(400).json({
     code: "ADVANCE_BOOKING_REQUIRED",
     message:
-      "Bookings must be scheduled at least 36 hours in advance."
+      `Bookings must be scheduled at least ${advanceBookingHours} hours in advance.`
   });
-
 }
+
+// =========================
+// SECURITY FIXED START TIMES
+// =========================
+
+if (isSecurity) {
+  const bookingStart = new Date(startISO);
+
+  const startHour = bookingStart.getHours();
+  const startMinute = bookingStart.getMinutes();
+  const startSecond = bookingStart.getSeconds();
+
+  // Security fixed slots must start exactly on the hour
+  if (startMinute !== 0 || startSecond !== 0) {
+    return res.status(400).json({
+      code: "INVALID_SECURITY_SLOT",
+      message: "Please select a valid fixed Security lab time slot."
+    });
+  }
+
+  // CCIE Security Exam Lab:
+  // 12am, 4am, 8am, 12pm, 4pm, 8pm
+  if (normalizedLabTopic === "SECURITY_EXAM") {
+    const allowedStartHours = [0, 4, 8, 12, 16, 20];
+
+    if (!allowedStartHours.includes(startHour)) {
+      return res.status(400).json({
+        code: "INVALID_SECURITY_SLOT",
+        message:
+          "CCIE Security Exam Lab bookings are allowed only in fixed 4-hour slots."
+      });
+    }
+  }
+
+  // ISE Lab:
+  // every 2 hours
+  if (normalizedLabTopic === "ISE") {
+    const allowedStartHours = [
+      0, 2, 4, 6, 8, 10,
+      12, 14, 16, 18, 20, 22
+    ];
+
+    if (!allowedStartHours.includes(startHour)) {
+      return res.status(400).json({
+        code: "INVALID_ISE_SLOT",
+        message:
+          "ISE Lab bookings are allowed only in fixed 2-hour slots."
+      });
+    }
+  }
+}
+
+
 const start = startISO.replace("T", " ");
 const endDate = new Date(
   new Date(startISO).getTime() +
@@ -250,24 +346,42 @@ console.log("COURSE:", course);
 console.log("START:", start);
 console.log("END:", end);
 
-  const [[conflict]] = await conn.execute(
+let securityLabConflictFilter = "";
+const conflictParams = [
+  effectiveRack,
+  vendor,
+  course,
+];
+
+if (isSecurity && normalizedLabTopic === "ISE") {
+  securityLabConflictFilter = "AND labTopic = ?";
+  conflictParams.push("ISE");
+}
+
+if (isSecurity && normalizedLabTopic === "SECURITY_EXAM") {
+  // Old Security bookings may have NULL labTopic.
+  // Treat them as Security Exam bookings.
+  securityLabConflictFilter =
+    "AND (labTopic = ? OR labTopic IS NULL OR labTopic = '')";
+
+  conflictParams.push("SECURITY_EXAM");
+}
+
+conflictParams.push(end, start);
+
+const [[conflict]] = await conn.execute(
   `
   SELECT COUNT(*) as count
   FROM bookings
   WHERE rack = ?
-  AND vendor = ?
-  AND course = ?
- AND status IN ('RESERVED','ACTIVE')
-  AND startTime < ?
-  AND endTime > ?
+    AND vendor = ?
+    AND course = ?
+    ${securityLabConflictFilter}
+    AND status IN ('RESERVED','ACTIVE')
+    AND startTime < ?
+    AND endTime > ?
   `,
- [
-  effectiveRack,
-  vendor,
-  course,
-  end,
-  start
-]
+  conflictParams
 );
 
 console.log("CONFLICT COUNT:", conflict.count);
@@ -311,7 +425,9 @@ if (conflict.count > 0) {
     courseRow.id,
     vendor,
     course,
-    isDataCenter ? normalizedLabTopic : null,
+  (isDataCenter || isSecurity)
+  ? normalizedLabTopic
+  : null,
     effectiveRack,
     start,
     end,
@@ -338,21 +454,58 @@ for (const pkg of packages) {
   if (creditsToDeduct <= 0) break;
 
   const deduct = Math.min(
-    pkg.remainingCredits,
+    Number(pkg.remainingCredits),
     creditsToDeduct
   );
 
-  // Deduct from package
+  // =========================
+  // DEDUCT FROM CREDIT PACKAGE
+  // =========================
   await conn.execute(
     `
     UPDATE credit_packages
     SET remainingCredits = remainingCredits - ?
     WHERE id = ?
+      AND userId = ?
+      AND remainingCredits >= ?
     `,
-    [deduct, pkg.id]
+    [
+      deduct,
+      pkg.id,
+      userId,
+      deduct
+    ]
+  );
+
+  // =========================
+  // RECORD PACKAGE ALLOCATION
+  // Used later for exact refund
+  // =========================
+  await conn.execute(
+    `
+    INSERT INTO booking_credit_allocations
+    (
+      bookingId,
+      creditPackageId,
+      creditsUsed,
+      refundedCredits
+    )
+    VALUES (?, ?, ?, 0)
+    `,
+    [
+      ins.insertId,
+      pkg.id,
+      deduct
+    ]
   );
 
   creditsToDeduct -= deduct;
+}
+
+if (creditsToDeduct > 0) {
+  throw new Error(
+    "Credit deduction could not be completed."
+  );
 }
 
 // =========================
@@ -466,11 +619,14 @@ export async function upcomingBooking(req, res) {
 
     const { vendor, course, labTopic } = req.query;
 
-    const isDataCenter = course === "dc-scheduler";
+const isDataCenter = course === "dc-scheduler";
+const isSecurity = course === "security-scheduler";
 
-    let normalizedLabTopic = null;
-    let rackFilter = "";
-    const params = [userId, vendor, course];
+let normalizedLabTopic = null;
+let rackFilter = "";
+let labTopicFilter = "";
+
+const params = [userId, vendor, course];
 
     // =========================
     // DATA CENTER LAB FILTER
@@ -492,6 +648,33 @@ export async function upcomingBooking(req, res) {
       );
     }
 
+   // =========================
+// SECURITY LAB FILTER
+// =========================
+if (isSecurity && labTopic) {
+  normalizedLabTopic = String(labTopic)
+    .trim()
+    .toUpperCase();
+
+  if (!["SECURITY_EXAM", "ISE"].includes(normalizedLabTopic)) {
+    return res.status(400).json({
+      message: "Invalid Security lab."
+    });
+  }
+
+  if (normalizedLabTopic === "ISE") {
+    labTopicFilter = "AND labTopic = ?";
+    params.push("ISE");
+  }
+
+  if (normalizedLabTopic === "SECURITY_EXAM") {
+    labTopicFilter =
+      "AND (labTopic = ? OR labTopic IS NULL OR labTopic = '')";
+
+    params.push("SECURITY_EXAM");
+  }
+}
+
     const [rows] = await db.execute(
       `
       SELECT
@@ -508,7 +691,8 @@ export async function upcomingBooking(req, res) {
         AND vendor = ?
         AND course = ?
         ${rackFilter}
-        AND status = 'RESERVED'
+       ${labTopicFilter}
+       AND status = 'RESERVED'
        AND endTime > CONVERT_TZ(
         UTC_TIMESTAMP(),
        '+00:00',
@@ -703,203 +887,445 @@ function formatMySQLDateTime(date) {
 
 }
 export async function getAvailableSlots(req, res) {
+  try {
+    const {
+      vendor,
+      course,
+      rack,
+      date,
+      bookingId
+    } = req.query;
 
-    try {
+    // =========================
+    // BASIC VALIDATION
+    // =========================
+    if (!vendor || !course || !rack || !date) {
+      return res.status(400).json({
+        message: "Missing required parameters."
+      });
+    }
 
-       const { vendor, course, rack, date, bookingId } = req.query;
+    if (!bookingId) {
+      return res.status(400).json({
+        message: "Booking ID is required."
+      });
+    }
 
-        if (!vendor || !course || !rack || !date) {
-            return res.status(400).json({
-                message: "Missing required parameters."
-            });
-        }
-         if (!bookingId) {
-            return res.status(400).json({
-                message: "Booking ID is required."
-            });
-        }
-
-      // =========================
-    // Load Current Booking
-     // =========================
-
-       const [[currentBooking]] = await db.execute(
+    // =========================
+    // LOAD CURRENT BOOKING
+    // =========================
+    const [[currentBooking]] = await db.execute(
       `
-     SELECT
-     course,
-     labTopic,
-     rack,
-     startTime,
-     endTime
-     FROM bookings
-     WHERE id = ?
-     AND status IN ('RESERVED','ACTIVE')
-    `,
-    [bookingId]
+      SELECT
+        vendor,
+        course,
+        labTopic,
+        rack,
+        startTime,
+        endTime
+      FROM bookings
+      WHERE id = ?
+        AND userId = ?
+        AND status IN ('RESERVED','ACTIVE')
+      `,
+      [
+        bookingId,
+        req.user.id
+      ]
     );
 
     if (!currentBooking) {
-     return res.status(404).json({
+      return res.status(404).json({
         message: "Booking not found."
-     });
-     }
+      });
+    }
 
+    // Prevent request/course mismatch
+    if (
+      currentBooking.vendor !== vendor ||
+      currentBooking.course !== course
+    ) {
+      return res.status(400).json({
+        message: "Booking course details do not match."
+      });
+    }
+
+    // =========================
+    // 24-HOUR RESCHEDULE RULE
+    // Student must reschedule at least
+    // 24 hours before current session
+    // =========================
+    const currentBookingStart =
+      new Date(currentBooking.startTime);
+
+    const rescheduleCutoffTime =
+      currentBookingStart.getTime() -
+      (24 * 60 * 60 * 1000);
+
+    if (Date.now() > rescheduleCutoffTime) {
+      return res.status(400).json({
+        code: "RESCHEDULE_WINDOW_CLOSED",
+        message:
+          "This booking can no longer be rescheduled. Rescheduling is allowed only up to 24 hours before the session."
+      });
+    }
 
     const isDataCenter =
-    currentBooking.course === "dc-scheduler";
+      currentBooking.course === "dc-scheduler";
 
-   let effectiveRack = rack;
+    const isSecurity =
+      currentBooking.course === "security-scheduler";
 
-   if (isDataCenter) {
-   const bookingLabTopic = String(
-    currentBooking.labTopic || ""
-   )
-    .trim()
-    .toUpperCase();
+    let effectiveRack = rack;
+    let normalizedSecurityLab = null;
 
-   if (
-    !bookingLabTopic ||
-    !DC_LAB_RACK_MAP[bookingLabTopic]
-   ) {
-    return res.status(400).json({
-      message:
-        "This Data Center booking does not have a valid lab assignment."
-    });
-   }
+    // =========================
+    // DATA CENTER
+    // Preserve existing ACI/NDFC/UCS mapping
+    // =========================
+    if (isDataCenter) {
+      const bookingLabTopic = String(
+        currentBooking.labTopic || ""
+      )
+        .trim()
+        .toUpperCase();
 
-   effectiveRack =
-    DC_LAB_RACK_MAP[bookingLabTopic];
-   }
+      if (
+        !bookingLabTopic ||
+        !DC_LAB_RACK_MAP[bookingLabTopic]
+      ) {
+        return res.status(400).json({
+          message:
+            "This Data Center booking does not have a valid lab assignment."
+        });
+      }
 
-     // =========================
-    // Calculate Booking Duration
-   // =========================
+      effectiveRack =
+        DC_LAB_RACK_MAP[bookingLabTopic];
+    }
 
-     const bookingDurationMinutes =
+    // =========================
+    // SECURITY LAB TYPE
+    // =========================
+    if (isSecurity) {
+      const bookingLabTopic = String(
+        currentBooking.labTopic || ""
+      )
+        .trim()
+        .toUpperCase();
+
+      /*
+        Existing/old Security bookings with
+        NULL labTopic are treated as
+        Security Exam bookings.
+      */
+      normalizedSecurityLab =
+        bookingLabTopic === "ISE"
+          ? "ISE"
+          : "SECURITY_EXAM";
+
+      // ISE has one internal rack
+      if (normalizedSecurityLab === "ISE") {
+        effectiveRack = "1";
+      }
+    }
+
+    // =========================
+    // CURRENT BOOKING DURATION
+    // Used by existing courses
+    // =========================
+    const bookingDurationMinutes =
       Math.round(
         (
-            new Date(currentBooking.endTime) -
-            new Date(currentBooking.startTime)
+          new Date(currentBooking.endTime) -
+          new Date(currentBooking.startTime)
         ) / 60000
-       );
+      );
 
-        // Load all booked slots for selected rack/date
-        const [bookings] = await db.execute(
-          `
-         SELECT
-         id,
-         startTime,
-         endTime
-         FROM bookings
-         WHERE vendor = ?
-         AND course = ?
-         AND rack = ?
-         AND status IN ('RESERVED','ACTIVE')
-         AND id <> ?
-         AND DATE(startTime) = ?
-          ORDER BY startTime ASC
-          `,
-         [
-       vendor,
-       course,
-       effectiveRack,
-       bookingId,
-       date
-        ]
-        );
-
-       // =========================
-    // Generate All Possible Slots
     // =========================
+    // SECURITY BOOKING FILTER
+    // =========================
+    let securityLabFilter = "";
+
+    if (
+      isSecurity &&
+      normalizedSecurityLab === "ISE"
+    ) {
+      securityLabFilter =
+        "AND labTopic = ?";
+    }
+
+    if (
+      isSecurity &&
+      normalizedSecurityLab === "SECURITY_EXAM"
+    ) {
+      securityLabFilter =
+        "AND (labTopic = ? OR labTopic IS NULL OR labTopic = '')";
+    }
+
+    // =========================
+    // LOAD BUSY BOOKINGS
+    // =========================
+    let queryParams;
+
+    if (isSecurity) {
+      queryParams = [
+        vendor,
+        course,
+        effectiveRack,
+        bookingId,
+        normalizedSecurityLab,
+        date
+      ];
+    } else {
+      queryParams = [
+        vendor,
+        course,
+        effectiveRack,
+        bookingId,
+        date
+      ];
+    }
+
+    const [bookings] = await db.execute(
+      `
+      SELECT
+        id,
+        startTime,
+        endTime
+      FROM bookings
+      WHERE vendor = ?
+        AND course = ?
+        AND rack = ?
+        AND status IN ('RESERVED','ACTIVE')
+        AND id <> ?
+        ${securityLabFilter}
+        AND DATE(startTime) = ?
+      ORDER BY startTime ASC
+      `,
+      queryParams
+    );
+
+    // =========================
+    // NEW SLOT MUST ALSO BE
+    // AT LEAST 24 HOURS AWAY
+    // =========================
+    const minimumNewSlotTime =
+      new Date(
+        Date.now() +
+        (24 * 60 * 60 * 1000)
+      );
 
     const allSlots = [];
 
-    const dayStart = new Date(`${date}T00:00:00`);
-    const dayEnd = new Date(`${date}T23:59:59`);
+    // =========================
+    // SECURITY FIXED SLOTS
+    // =========================
+    if (isSecurity) {
+      let allowedStartHours;
+      let fixedDurationMinutes;
 
-   for (
-    let slotStart = new Date(dayStart);
-    slotStart < dayEnd;
-    slotStart.setHours(slotStart.getHours() + 1)
-    ) {
+      // ISE
+      if (normalizedSecurityLab === "ISE") {
+        allowedStartHours = [
+          0, 2, 4, 6, 8, 10,
+          12, 14, 16, 18, 20, 22
+        ];
 
-    const slotEnd = new Date(slotStart);
+        fixedDurationMinutes = 120;
+      }
 
-    slotEnd.setMinutes(
-        slotEnd.getMinutes() + bookingDurationMinutes
-    );
+      // Security Exam
+      else {
+        allowedStartHours = [
+          0,
+          4,
+          8,
+          12,
+          16,
+          20
+        ];
 
-    // Don't allow slots crossing midnight
-    if (slotEnd > dayEnd) {
-        break;
-    }
+        fixedDurationMinutes = 240;
+      }
 
-    allSlots.push({
-        startTime: new Date(slotStart),
-        endTime: new Date(slotEnd)
-    });
+      for (const hour of allowedStartHours) {
+        const slotStart =
+          new Date(`${date}T00:00:00`);
 
-    }
-
-     // STEP 6 WILL COME HERE
-     // =========================
-     // Remove Busy Slots
-     // =========================
-
-   const availableSlots = allSlots.filter((slot) => {
-    return !bookings.some((booking) => {
-        const bookingStart = new Date(booking.startTime);
-        const bookingEnd = new Date(booking.endTime);
-        return (
-            slot.startTime < bookingEnd &&
-            slot.endTime > bookingStart
-
+        slotStart.setHours(
+          hour,
+          0,
+          0,
+          0
         );
 
-    });
+        const slotEnd =
+          new Date(
+            slotStart.getTime() +
+            fixedDurationMinutes * 60000
+          );
 
-    });
+        // New reschedule slot must
+        // be at least 24 hours away
+        if (slotStart < minimumNewSlotTime) {
+          continue;
+        }
 
-    // =========================
-   // Return Available Slots
-    // =========================
-
-  return res.json({
-  slots: availableSlots.map(slot => ({
-    startTime: formatMySQLDateTime(slot.startTime),
-    endTime: formatMySQLDateTime(slot.endTime),
-  })),
-  });
-   
-    }
-    catch (err) {
-
-        console.error("getAvailableSlots error:", err);
-
-        return res.status(500).json({
-            message: "Failed to load available slots."
+        allSlots.push({
+          startTime: slotStart,
+          endTime: slotEnd
         });
-
+      }
     }
 
+    // =========================
+    // EXISTING COURSES
+    // DC / EI / Wireless / FCX etc.
+    // Keep current hourly behaviour
+    // =========================
+    else {
+      const dayStart =
+        new Date(`${date}T00:00:00`);
+
+      const dayEnd =
+        new Date(`${date}T23:59:59`);
+
+      for (
+        let slotStart = new Date(dayStart);
+        slotStart < dayEnd;
+        slotStart.setHours(
+          slotStart.getHours() + 1
+        )
+      ) {
+        const currentSlotStart =
+          new Date(slotStart);
+
+        const slotEnd =
+          new Date(currentSlotStart);
+
+        slotEnd.setMinutes(
+          slotEnd.getMinutes() +
+          bookingDurationMinutes
+        );
+
+        // Preserve existing behaviour:
+        // normal course session
+        // cannot cross midnight
+        if (slotEnd > dayEnd) {
+          break;
+        }
+
+        // New reschedule slot must
+        // be at least 24 hours away
+        if (
+          currentSlotStart <
+          minimumNewSlotTime
+        ) {
+          continue;
+        }
+
+        allSlots.push({
+          startTime:
+            currentSlotStart,
+
+          endTime:
+            slotEnd
+        });
+      }
+    }
+
+    // =========================
+    // REMOVE BUSY SLOTS
+    // =========================
+    const availableSlots =
+      allSlots.filter((slot) => {
+        return !bookings.some(
+          (booking) => {
+            const bookingStart =
+              new Date(
+                booking.startTime
+              );
+
+            const bookingEnd =
+              new Date(
+                booking.endTime
+              );
+
+            return (
+              slot.startTime <
+                bookingEnd &&
+              slot.endTime >
+                bookingStart
+            );
+          }
+        );
+      });
+
+    // =========================
+    // RETURN AVAILABLE SLOTS
+    // =========================
+    return res.json({
+      slots: availableSlots.map(
+        (slot) => ({
+          startTime:
+            formatMySQLDateTime(
+              slot.startTime
+            ),
+
+          endTime:
+            formatMySQLDateTime(
+              slot.endTime
+            )
+        })
+      )
+    });
+
+  } catch (err) {
+    console.error(
+      "getAvailableSlots error:",
+      err
+    );
+
+    return res.status(500).json({
+      message:
+        "Failed to load available slots."
+    });
+  }
 }
 
 // 2️⃣ Insert into credit_ledger
-
 export async function rescheduleBooking(req, res) {
-  try {
-    const userId = req.user.id;
-    const { id } = req.params;
-    const { rack, startTime, endTime } = req.body;
+  const userId = req.user.id;
+  const { id } = req.params;
 
-    // Check booking belongs to logged-in user
+  const {
+    rack,
+    startTime,
+    endTime
+  } = req.body;
+
+  // =========================
+  // BASIC VALIDATION
+  // =========================
+  if (!rack || !startTime || !endTime) {
+    return res.status(400).json({
+      code: "INVALID_RESCHEDULE_INPUT",
+      message: "Please select a valid rack and time slot."
+    });
+  }
+
+  try {
+    // =========================
+    // LOAD CURRENT BOOKING
+    // =========================
     const [[booking]] = await db.execute(
       `
       SELECT *
       FROM bookings
       WHERE id = ?
-      AND userId = ?
-      AND status IN ('RESERVED','ACTIVE')
+        AND userId = ?
+        AND status IN ('RESERVED','ACTIVE')
       `,
       [id, userId]
     );
@@ -910,165 +1336,826 @@ export async function rescheduleBooking(req, res) {
       });
     }
 
- const isDataCenter =
-  booking.course === "dc-scheduler";
+    // =========================
+    // COURSE TYPE
+    // =========================
+    const isDataCenter =
+      booking.course === "dc-scheduler";
 
-let effectiveRack = rack;
+    const isSecurity =
+      booking.course === "security-scheduler";
 
-if (isDataCenter) {
-  const bookingLabTopic = String(
-    booking.labTopic || ""
-  )
-    .trim()
-    .toUpperCase();
+    // =========================
+    // PARSE TIMES
+    // =========================
+    const currentBookingStart =
+      new Date(booking.startTime);
 
-  if (
-    !bookingLabTopic ||
-    !DC_LAB_RACK_MAP[bookingLabTopic]
-  ) {
-    return res.status(400).json({
-      message:
-        "This Data Center booking does not have a valid lab assignment."
-    });
-  }
+    const currentBookingEnd =
+      new Date(booking.endTime);
 
-  effectiveRack =
-    DC_LAB_RACK_MAP[bookingLabTopic];
-}
+    const newStart =
+      new Date(startTime);
 
-    // Check conflict (ignore current booking)
-     const [conflicts] = await db.execute(
-  `
-  SELECT
-      id,
-      rack,
-      startTime,
-      endTime
-  FROM bookings
-  WHERE rack = ?
-    AND vendor = ?
-    AND course = ?
-    AND status = 'RESERVED'
-    AND id <> ?
-    AND startTime < ?
-    AND endTime > ?
-  `,
-  [
-  effectiveRack,
-  booking.vendor,
-  booking.course,
-  id,
-  endTime,
-  startTime
-]
-);
+    const newEnd =
+      new Date(endTime);
 
-console.log(conflicts);
-
-   if (conflicts.length > 0) {
-      return res.status(409).json({
-        message: "Selected slot is already booked."
+    if (
+      Number.isNaN(newStart.getTime()) ||
+      Number.isNaN(newEnd.getTime())
+    ) {
+      return res.status(400).json({
+        code: "INVALID_RESCHEDULE_TIME",
+        message: "Invalid reschedule date or time."
       });
     }
 
-console.log("Received Start:", startTime);
-console.log("Received End:", endTime);
+    if (newEnd <= newStart) {
+      return res.status(400).json({
+        code: "INVALID_RESCHEDULE_RANGE",
+        message: "The selected end time must be after the start time."
+      });
+    }
 
-const mysqlStartTime = startTime.replace("T", " ");
+    // =========================
+    // 24-HOUR RESCHEDULE WINDOW
+    // Student must make the change
+    // at least 24 hours before
+    // CURRENT booking starts.
+    // =========================
+    const currentBookingCutoff =
+      currentBookingStart.getTime() -
+      (24 * 60 * 60 * 1000);
 
-const mysqlEndTime = endTime.replace("T", " ");
+    if (Date.now() > currentBookingCutoff) {
+      return res.status(400).json({
+        code: "RESCHEDULE_WINDOW_CLOSED",
+        message:
+          "Rescheduling is allowed only up to 24 hours before the scheduled session."
+      });
+    }
 
-// Save reschedule history before updating booking
+    // =========================
+    // NEW SLOT MUST ALSO BE
+    // AT LEAST 24 HOURS AWAY
+    // =========================
+    const minimumNewStartTime =
+      Date.now() +
+      (24 * 60 * 60 * 1000);
 
-await db.execute(
-`
-INSERT INTO booking_reschedule_history
-(
- bookingId,
- userId,
+    if (newStart.getTime() < minimumNewStartTime) {
+      return res.status(400).json({
+        code: "RESCHEDULE_ADVANCE_REQUIRED",
+        message:
+          "The new booking slot must be at least 24 hours in advance."
+      });
+    }
 
- oldRack,
- oldStartTime,
- oldEndTime,
+    // =========================
+    // KEEP SAME BOOKING DURATION
+    // Prevent direct API request
+    // from changing 3h/4h/8h etc.
+    // =========================
+    const oldDurationMinutes =
+      Math.round(
+        (
+          currentBookingEnd -
+          currentBookingStart
+        ) / 60000
+      );
 
- newRack,
- newStartTime,
- newEndTime,
+    const newDurationMinutes =
+      Math.round(
+        (
+          newEnd -
+          newStart
+        ) / 60000
+      );
 
- rescheduledBy,
- createdAt
-)
-VALUES
-(
- ?,
- ?,
+    if (
+      newDurationMinutes !==
+      oldDurationMinutes
+    ) {
+      return res.status(400).json({
+        code: "INVALID_RESCHEDULE_DURATION",
+        message:
+          "The rescheduled session must keep the original booking duration."
+      });
+    }
 
- ?,
- ?,
- ?,
+    // =========================
+    // EFFECTIVE RACK
+    // =========================
+    let effectiveRack = String(rack);
 
- ?,
- ?,
- ?,
+    // =========================
+    // DATA CENTER
+    // Keep ACI / NDFC / UCS
+    // locked to mapped rack
+    // =========================
+    if (isDataCenter) {
+      const bookingLabTopic = String(
+        booking.labTopic || ""
+      )
+        .trim()
+        .toUpperCase();
 
- ?,
- NOW()
-)
-`,
-[
- booking.id,
- userId,
+      if (
+        !bookingLabTopic ||
+        !DC_LAB_RACK_MAP[bookingLabTopic]
+      ) {
+        return res.status(400).json({
+          message:
+            "This Data Center booking does not have a valid lab assignment."
+        });
+      }
 
- booking.rack,
- booking.startTime,
- booking.endTime,
+      effectiveRack =
+        DC_LAB_RACK_MAP[bookingLabTopic];
+    }
 
- rack,
- mysqlStartTime,
- mysqlEndTime,
+    // =========================
+    // SECURITY LAB
+    // =========================
+    let normalizedSecurityLab = null;
 
- "Student"
-]
-);
+    if (isSecurity) {
+      const bookingLabTopic = String(
+        booking.labTopic || ""
+      )
+        .trim()
+        .toUpperCase();
 
-const conn = await db.getConnection();
+      /*
+        Existing old Security bookings
+        with no labTopic are treated as
+        Security Exam bookings.
+      */
+      normalizedSecurityLab =
+        bookingLabTopic === "ISE"
+          ? "ISE"
+          : "SECURITY_EXAM";
 
-try {
+      // ISE has one internal rack
+      if (normalizedSecurityLab === "ISE") {
+        effectiveRack = "1";
+      }
 
-  await conn.query(
-    "SET time_zone = '+05:30'"
-  );
+      const startHour =
+        newStart.getHours();
 
-  await conn.execute(
-    `
-    UPDATE bookings
-    SET rack = ?,
-        startTime = ?,
-        endTime = ?
-    WHERE id = ?
-    `,
-    [
-      rack,
-      mysqlStartTime,
+      const startMinute =
+        newStart.getMinutes();
+
+      const startSecond =
+        newStart.getSeconds();
+
+      // All Security/ISE slots
+      // start exactly on the hour.
+      if (
+        startMinute !== 0 ||
+        startSecond !== 0
+      ) {
+        return res.status(400).json({
+          code: "INVALID_SECURITY_SLOT",
+          message:
+            "Please select a valid fixed Security lab time slot."
+        });
+      }
+
+      // =========================
+      // SECURITY EXAM
+      // 6 fixed 4-hour slots
+      // =========================
+      if (
+        normalizedSecurityLab ===
+        "SECURITY_EXAM"
+      ) {
+        const allowedStartHours = [
+          0,
+          4,
+          8,
+          12,
+          16,
+          20
+        ];
+
+        if (
+          !allowedStartHours.includes(
+            startHour
+          )
+        ) {
+          return res.status(400).json({
+            code: "INVALID_SECURITY_SLOT",
+            message:
+              "CCIE Security Exam Lab can only be rescheduled to a fixed 4-hour slot."
+          });
+        }
+
+        if (newDurationMinutes !== 240) {
+          return res.status(400).json({
+            code: "INVALID_SECURITY_DURATION",
+            message:
+              "CCIE Security Exam Lab sessions must be exactly 4 hours."
+          });
+        }
+      }
+
+      // =========================
+      // ISE
+      // 12 fixed 2-hour slots
+      // =========================
+      if (
+        normalizedSecurityLab === "ISE"
+      ) {
+        const allowedStartHours = [
+          0, 2, 4, 6, 8, 10,
+          12, 14, 16, 18, 20, 22
+        ];
+
+        if (
+          !allowedStartHours.includes(
+            startHour
+          )
+        ) {
+          return res.status(400).json({
+            code: "INVALID_ISE_SLOT",
+            message:
+              "ISE Lab can only be rescheduled to a fixed 2-hour slot."
+          });
+        }
+
+        if (newDurationMinutes !== 120) {
+          return res.status(400).json({
+            code: "INVALID_ISE_DURATION",
+            message:
+              "ISE Lab sessions must be exactly 2 hours."
+          });
+        }
+      }
+    }
+
+    // =========================
+    // MYSQL DATE FORMAT
+    // =========================
+    const mysqlStartTime =
+      startTime.replace("T", " ");
+
+    const mysqlEndTime =
+      endTime.replace("T", " ");
+
+    // =========================
+    // SECURITY CONFLICT FILTER
+    // =========================
+    let securityLabFilter = "";
+
+    const conflictParams = [
+      effectiveRack,
+      booking.vendor,
+      booking.course,
+      booking.id
+    ];
+
+    if (
+      isSecurity &&
+      normalizedSecurityLab === "ISE"
+    ) {
+      securityLabFilter =
+        "AND labTopic = ?";
+
+      conflictParams.push("ISE");
+    }
+
+    if (
+      isSecurity &&
+      normalizedSecurityLab ===
+        "SECURITY_EXAM"
+    ) {
+      securityLabFilter =
+        "AND (labTopic = ? OR labTopic IS NULL OR labTopic = '')";
+
+      conflictParams.push(
+        "SECURITY_EXAM"
+      );
+    }
+
+    conflictParams.push(
       mysqlEndTime,
-      id
-    ]
-  );
+      mysqlStartTime
+    );
 
-} finally {
+    // =========================
+    // TRANSACTION
+    // Conflict + History + Update
+    // =========================
+    const conn =
+      await db.getConnection();
 
-  conn.release();
+    try {
+      await conn.query(
+        "SET time_zone = '+05:30'"
+      );
 
-}
+      await conn.beginTransaction();
+
+      // =========================
+      // CHECK CONFLICT
+      // =========================
+      const [conflicts] =
+        await conn.execute(
+          `
+          SELECT id
+          FROM bookings
+          WHERE rack = ?
+            AND vendor = ?
+            AND course = ?
+            AND status IN ('RESERVED','ACTIVE')
+            AND id <> ?
+            ${securityLabFilter}
+            AND startTime < ?
+            AND endTime > ?
+          `,
+          conflictParams
+        );
+
+      if (conflicts.length > 0) {
+        await conn.rollback();
+
+        return res.status(409).json({
+          code: "SLOT_UNAVAILABLE",
+          message:
+            "Selected slot is already booked."
+        });
+      }
+
+      // =========================
+      // SAVE RESCHEDULE HISTORY
+      // =========================
+      await conn.execute(
+        `
+        INSERT INTO booking_reschedule_history
+        (
+          bookingId,
+          userId,
+          oldRack,
+          oldStartTime,
+          oldEndTime,
+          newRack,
+          newStartTime,
+          newEndTime,
+          rescheduledBy,
+          createdAt
+        )
+        VALUES
+        (
+          ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW()
+        )
+        `,
+        [
+          booking.id,
+          userId,
+
+          booking.rack,
+          booking.startTime,
+          booking.endTime,
+
+          effectiveRack,
+          mysqlStartTime,
+          mysqlEndTime,
+
+          "Student"
+        ]
+      );
+
+      // =========================
+      // UPDATE BOOKING
+      // =========================
+      await conn.execute(
+        `
+        UPDATE bookings
+        SET rack = ?,
+            startTime = ?,
+            endTime = ?
+        WHERE id = ?
+          AND userId = ?
+        `,
+        [
+          effectiveRack,
+          mysqlStartTime,
+          mysqlEndTime,
+          booking.id,
+          userId
+        ]
+      );
+
+      await conn.commit();
+
+    } catch (transactionError) {
+      await conn.rollback();
+      throw transactionError;
+
+    } finally {
+      conn.release();
+    }
+
     return res.json({
-      message: "Booking rescheduled successfully."
+      message:
+        "Booking rescheduled successfully."
     });
 
   } catch (err) {
-    console.error("rescheduleBooking error:", err);
+    console.error(
+      "rescheduleBooking error:",
+      err
+    );
 
     return res.status(500).json({
-      message: "Failed to reschedule booking."
+      message:
+        "Failed to reschedule booking."
     });
+  }
+}
+
+
+
+/* =========================
+   CANCEL BOOKING - STUDENT
+========================= */
+export async function cancelBooking(req, res) {
+  const conn = await db.getConnection();
+
+  try {
+    const userId = req.user.id;
+    const { id } = req.params;
+
+    const reason =
+      String(req.body?.reason || "")
+        .trim()
+        .slice(0, 255) || null;
+
+    await conn.query(
+      "SET time_zone = '+05:30'"
+    );
+
+    await conn.beginTransaction();
+
+    // =========================
+    // LOCK BOOKING
+    // =========================
+    const [[booking]] = await conn.execute(
+      `
+      SELECT
+        id,
+        userId,
+        course,
+        labTopic,
+        rack,
+        startTime,
+        endTime,
+        status,
+        creditsUsed,
+        TIMESTAMPDIFF(
+          MINUTE,
+          NOW(),
+          startTime
+        ) AS minutesUntilStart
+      FROM bookings
+      WHERE id = ?
+        AND userId = ?
+      FOR UPDATE
+      `,
+      [id, userId]
+    );
+
+    if (!booking) {
+      await conn.rollback();
+
+      return res.status(404).json({
+        code: "BOOKING_NOT_FOUND",
+        message: "Booking not found."
+      });
+    }
+
+    // =========================
+    // PREVENT DOUBLE CANCEL
+    // =========================
+    if (booking.status === "CANCELLED") {
+      await conn.rollback();
+
+      return res.status(409).json({
+        code: "ALREADY_CANCELLED",
+        message:
+          "This booking has already been cancelled."
+      });
+    }
+
+    if (
+      !["RESERVED", "ACTIVE"].includes(
+        booking.status
+      )
+    ) {
+      await conn.rollback();
+
+      return res.status(400).json({
+        code: "BOOKING_NOT_CANCELLABLE",
+        message:
+          "This booking cannot be cancelled."
+      });
+    }
+
+    // =========================
+    // FUTURE OPTION - NOT ACTIVE
+    // =========================
+    /*
+      If manager later wants a limit like:
+      2 / 3 / 4 student cancellations per month,
+      we can count rows from booking_cancellations
+      where cancelledBy = 'Student'.
+
+      Keep this commented for now.
+      Do NOT enable until business confirms the rule.
+    */
+
+    // =========================
+    // CANCELLATION POLICY
+    // Security / ISE = 12 hours
+    // Other courses = 24 hours
+    // =========================
+    const isSecurity =
+      booking.course === "security-scheduler";
+
+    const cancellationHours =
+      isSecurity ? 12 : 24;
+
+    const requiredMinutes =
+      cancellationHours * 60;
+
+    if (
+      Number(booking.minutesUntilStart) <
+      requiredMinutes
+    ) {
+      await conn.rollback();
+
+      return res.status(400).json({
+        code: "CANCELLATION_WINDOW_CLOSED",
+        message:
+          `Cancellation is allowed only up to ${cancellationHours} hours before the session.`
+      });
+    }
+
+    // =========================
+    // LOCK CREDIT ALLOCATIONS
+    // =========================
+    const [allocations] =
+      await conn.execute(
+        `
+        SELECT
+          id,
+          bookingId,
+          creditPackageId,
+          creditsUsed,
+          refundedCredits
+        FROM booking_credit_allocations
+        WHERE bookingId = ?
+        FOR UPDATE
+        `,
+        [booking.id]
+      );
+
+    // =========================
+    // OLD BOOKING PROTECTION
+    // =========================
+    if (allocations.length === 0) {
+      await conn.rollback();
+
+      return res.status(409).json({
+        code: "LEGACY_BOOKING_REFUND_REQUIRED",
+        message:
+          "This booking was created before automatic refund tracking was enabled. Please contact the administrator for cancellation."
+      });
+    }
+
+    // =========================
+    // VERIFY REFUND TOTAL
+    // =========================
+    const totalRefundable =
+      allocations.reduce(
+        (total, allocation) =>
+          total +
+          (
+            Number(allocation.creditsUsed) -
+            Number(allocation.refundedCredits || 0)
+          ),
+        0
+      );
+
+    const expectedCredits =
+      Number(booking.creditsUsed || 0);
+
+    if (totalRefundable <= 0) {
+      await conn.rollback();
+
+      return res.status(409).json({
+        code: "CREDITS_ALREADY_REFUNDED",
+        message:
+          "Credits for this booking have already been restored."
+      });
+    }
+
+    if (
+      totalRefundable !== expectedCredits
+    ) {
+      await conn.rollback();
+
+      return res.status(409).json({
+        code: "CREDIT_ALLOCATION_MISMATCH",
+        message:
+          "Unable to safely restore booking credits. Please contact the administrator."
+      });
+    }
+
+    // =========================
+    // RESTORE EXACT PACKAGES
+    // =========================
+    let totalRestored = 0;
+
+    for (const allocation of allocations) {
+      const creditsToRestore =
+        Number(allocation.creditsUsed) -
+        Number(allocation.refundedCredits || 0);
+
+      if (creditsToRestore <= 0) {
+        continue;
+      }
+
+      const [refundResult] =
+        await conn.execute(
+          `
+          UPDATE credit_packages
+          SET remainingCredits =
+              remainingCredits + ?
+          WHERE id = ?
+            AND userId = ?
+            AND remainingCredits + ?
+                <= originalCredits
+          `,
+          [
+            creditsToRestore,
+            allocation.creditPackageId,
+            userId,
+            creditsToRestore
+          ]
+        );
+
+      if (refundResult.affectedRows !== 1) {
+        throw new Error(
+          `Unable to restore credit package ${allocation.creditPackageId}.`
+        );
+      }
+
+      await conn.execute(
+        `
+        UPDATE booking_credit_allocations
+        SET refundedCredits = creditsUsed,
+            refundedAt = NOW()
+        WHERE id = ?
+          AND refundedCredits < creditsUsed
+        `,
+        [allocation.id]
+      );
+
+      totalRestored += creditsToRestore;
+    }
+
+    if (
+      totalRestored !== expectedCredits
+    ) {
+      throw new Error(
+        "Credit restoration total does not match booking credits."
+      );
+    }
+
+    // =========================
+    // ADD POSITIVE CREDIT LEDGER
+    // =========================
+    await conn.execute(
+      `
+      INSERT INTO credit_ledger
+      (
+        userId,
+        bookingId,
+        delta,
+        reason
+      )
+      VALUES (?, ?, ?, ?)
+      `,
+      [
+        userId,
+        booking.id,
+        totalRestored,
+        "Booking cancellation refund"
+      ]
+    );
+
+    // =========================
+    // SAVE CANCELLATION AUDIT
+    // =========================
+    await conn.execute(
+      `
+      INSERT INTO booking_cancellations
+      (
+        bookingId,
+        userId,
+        cancelledBy,
+        creditsRestored,
+        reason
+      )
+      VALUES (?, ?, ?, ?, ?)
+      `,
+      [
+        booking.id,
+        userId,
+        "Student",
+        totalRestored,
+        reason
+      ]
+    );
+
+    // =========================
+    // MARK BOOKING CANCELLED
+    // =========================
+    const [cancelResult] =
+      await conn.execute(
+        `
+        UPDATE bookings
+        SET status = 'CANCELLED'
+        WHERE id = ?
+          AND userId = ?
+          AND status IN ('RESERVED','ACTIVE')
+        `,
+        [
+          booking.id,
+          userId
+        ]
+      );
+
+    if (
+      cancelResult.affectedRows !== 1
+    ) {
+      throw new Error(
+        "Booking cancellation status update failed."
+      );
+    }
+
+    // =========================
+    // SYNC USERS.CREDITS
+    // =========================
+    await conn.execute(
+      `
+      UPDATE users
+      SET credits =
+      (
+        SELECT COALESCE(
+          SUM(remainingCredits),
+          0
+        )
+        FROM credit_packages
+        WHERE userId = ?
+          AND expiryDate > NOW()
+      )
+      WHERE id = ?
+      `,
+      [userId, userId]
+    );
+
+    await conn.commit();
+
+    return res.json({
+      message:
+        "Booking cancelled successfully.",
+      status: "CANCELLED",
+      creditsRestored: totalRestored
+    });
+
+  } catch (err) {
+    try {
+      await conn.rollback();
+    } catch {
+      // Ignore rollback error
+    }
+
+    console.error(
+      "cancelBooking error:",
+      err
+    );
+
+    return res.status(500).json({
+      code: "CANCELLATION_FAILED",
+      message:
+        "Unable to cancel this booking safely. Please try again."
+    });
+
+  } finally {
+    conn.release();
   }
 }

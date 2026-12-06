@@ -15,23 +15,61 @@ export async function getBusy(req, res) {
     const rack = norm(req.query.rack);
     const start = norm(req.query.start);
     const end = norm(req.query.end);
+    const labTopic = norm(req.query.labTopic).toUpperCase();
 
     if (!vendor || !course || !start || !end) {
-      return res.status(400).json({ message: "Missing vendor/course/start/end" });
+      return res.status(400).json({
+        message: "Missing vendor/course/start/end",
+      });
     }
 
-    const whereRack = rack ? "AND rack = ?" : "";
-    const params = rack
-      ? [vendor, course, rack, start, end]
-      : [vendor, course, start, end];
+    const isSecurity = course === "security-scheduler";
+
+    let whereRack = rack ? "AND rack = ?" : "";
+    let securityLabFilter = "";
+
+    const params = [vendor, course];
+
+    if (rack) {
+      params.push(rack);
+    }
+
+    // ---------------------------------
+    // CCIE SECURITY LAB FILTER
+    // ---------------------------------
+    if (isSecurity && labTopic === "ISE") {
+      securityLabFilter = "AND labTopic = ?";
+      params.push("ISE");
+    }
+
+    if (isSecurity && labTopic === "SECURITY_EXAM") {
+      // Existing Security bookings may have labTopic = NULL.
+      // Treat them as Exam Lab bookings.
+      securityLabFilter =
+        "AND (labTopic = ? OR labTopic IS NULL OR labTopic = '')";
+
+      params.push("SECURITY_EXAM");
+    }
+
+    params.push(start, end);
 
     const [rows] = await db.execute(
       `
-      SELECT id, userId, vendor, course, rack, startTime, endTime, status
+      SELECT
+        id,
+        userId,
+        vendor,
+        course,
+        labTopic,
+        rack,
+        startTime,
+        endTime,
+        status
       FROM bookings
       WHERE vendor = ?
         AND course = ?
         ${whereRack}
+        ${securityLabFilter}
         AND status IN ('RESERVED','ACTIVE')
         AND NOT (endTime <= ? OR startTime >= ?)
       ORDER BY startTime ASC
@@ -39,46 +77,32 @@ export async function getBusy(req, res) {
       params
     );
 
-    // const events = rows.map((r) => ({
-    //   id: r.id,
-    //   userId: r.userId,
-    //   vendor: r.vendor,
-    //   course: r.course,
-    //   rack: r.rack,
-    // start: r.startTime,
-    // end: r.endTime,
-    //   status: r.status,
-    // }));
-
-    // return res.json({ events });
-
     const events = rows.map((r) => ({
-  id: r.id,
-  userId: r.userId,
-  vendor: r.vendor,
-  course: r.course,
-  rack: r.rack,
-  // start: mysqlUtcToIso(r.startTime),
-  // end: mysqlUtcToIso(r.endTime),
-  start: r.startTime,
-  end: r.endTime,
-  status: r.status,
-}));
+      id: r.id,
+      userId: r.userId,
+      vendor: r.vendor,
+      course: r.course,
+      labTopic: r.labTopic,
+      rack: r.rack,
+      start: r.startTime,
+      end: r.endTime,
+      status: r.status,
+    }));
 
-const availableRacks =
-  COURSE_RACKS[course] || ["1"];
+    const availableRacks =
+      COURSE_RACKS[course] || ["1"];
 
-
-  
-return res.json({
-  events,
-  racks: availableRacks,
-});
-
+    return res.json({
+      events,
+      racks: availableRacks,
+    });
 
   } catch (err) {
     console.error("getBusy error:", err);
-    return res.status(500).json({ message: "Internal Server Error" });
+
+    return res.status(500).json({
+      message: "Internal Server Error",
+    });
   }
 }
 
