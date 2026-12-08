@@ -1,6 +1,38 @@
 import db from "../config/db.js";
 import { sendMail } from "../services/mailer.js";
 
+
+const RACK_TIMEZONE = "Asia/Kolkata";
+
+function parseIstDateTime(value) {
+  if (!value) return null;
+
+  const text = String(value)
+    .replace(" ", "T")
+    .replace("Z", "");
+
+  return new Date(`${text}+05:30`);
+}
+
+function formatBookingTime(value, timeZone) {
+  const date = parseIstDateTime(value);
+
+  if (!date || Number.isNaN(date.getTime())) {
+    return "";
+  }
+
+  return new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    weekday: "short",
+    day: "2-digit",
+    month: "short",
+    year: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+    hour12: true,
+  }).format(date);
+}
+
 const DC_LAB_RACK_MAP = {
   ACI: "1",
   NDFC: "2",
@@ -69,7 +101,7 @@ export async function createBooking(req, res) {
 
   try {
     const userId = req.user.id;
-   const {
+ const {
   vendor,
   course,
   rack,
@@ -77,6 +109,7 @@ export async function createBooking(req, res) {
   startISO,
   lengthMinutes,
   phone,
+  timeZone,
 } = req.body;
 
 const isDataCenter = course === "dc-scheduler";
@@ -407,19 +440,20 @@ if (conflict.count > 0) {
 
   const [ins] = await conn.execute(
   `INSERT INTO bookings
-   (
-     userId,
-     courseId,
-     vendor,
-     course,
-     labTopic,
-     rack,
-     startTime,
-     endTime,
-     status,
-     creditsUsed
-   )
-   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'RESERVED', ?)`,
+(
+  userId,
+  courseId,
+  vendor,
+  course,
+  labTopic,
+  rack,
+  startTime,
+  endTime,
+  timeZone,
+  status,
+  creditsUsed
+)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'RESERVED', ?)`,
   [
     userId,
     courseRow.id,
@@ -429,9 +463,10 @@ if (conflict.count > 0) {
   ? normalizedLabTopic
   : null,
     effectiveRack,
-    start,
-    end,
-    creditsNeeded
+start,
+end,
+timeZone || "Asia/Kolkata",
+creditsNeeded
   ]
 );
 
@@ -562,6 +597,119 @@ await conn.execute(
 );
 
 await conn.commit();
+
+// =========================
+// BOOKING CONFIRMATION EMAIL
+// =========================
+try {
+  const [[userRow]] = await conn.execute(
+    `
+    SELECT fullName, email
+    FROM users
+    WHERE id = ?
+    LIMIT 1
+    `,
+    [userId]
+  );
+
+  const [[bookingRow]] = await conn.execute(
+    `
+    SELECT
+      id,
+      startTime,
+      endTime,
+      timeZone
+    FROM bookings
+    WHERE id = ?
+    LIMIT 1
+    `,
+    [ins.insertId]
+  );
+
+  if (userRow?.email && bookingRow) {
+    const studentTimeZone =
+      bookingRow.timeZone || RACK_TIMEZONE;
+
+    const studentStart =
+      formatBookingTime(
+        bookingRow.startTime,
+        studentTimeZone
+      );
+
+    const studentEnd =
+      formatBookingTime(
+        bookingRow.endTime,
+        studentTimeZone
+      );
+
+    const istStart =
+      formatBookingTime(
+        bookingRow.startTime,
+        RACK_TIMEZONE
+      );
+
+    const istEnd =
+      formatBookingTime(
+        bookingRow.endTime,
+        RACK_TIMEZONE
+      );
+
+    const courseMap = {
+      "security-scheduler": "CCIE Security",
+      "dc-scheduler": "CCIE Data Center",
+      "ei-scheduler": "CCIE Enterprise Infrastructure",
+      "wireless-scheduler": "CCIE Wireless",
+    };
+
+    const courseTitle =
+      courseMap[course] || course;
+
+    await sendMail({
+      to: userRow.email,
+      subject: "Rack Booking Confirmed",
+      html: `
+        <h2>Hello ${userRow.fullName}</h2>
+
+        <p>Your rack booking has been confirmed successfully.</p>
+
+        <p>
+          <b>Course:</b> ${courseTitle}
+        </p>
+
+        <p>
+          <b>Rack:</b> Rack ${effectiveRack}
+        </p>
+
+        <p>
+          <b>Your Time:</b><br>
+          ${studentStart}<br>
+          to<br>
+          ${studentEnd}<br>
+          <small>${studentTimeZone}</small>
+        </p>
+
+        <p>
+          <b>IST Reference:</b><br>
+          ${istStart}<br>
+          to<br>
+          ${istEnd}<br>
+          <small>Asia/Kolkata</small>
+        </p>
+
+        <p>
+          <b>Booking ID:</b> ${bookingRow.id}
+        </p>
+      `
+    });
+  }
+
+} catch (mailErr) {
+  console.error(
+    "Booking confirmation email failed:",
+    mailErr.message
+  );
+}
+
 return res.status(201).json({
   message: "Reservation confirmed successfully.",
   creditsRemaining:

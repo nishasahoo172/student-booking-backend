@@ -4,16 +4,51 @@ import { sendMail } from "../services/mailer.js";
 
 console.log("Reminder cron loaded...");
 
+const RACK_TIMEZONE = "Asia/Kolkata";
+
+function parseIstDateTime(value) {
+  if (!value) return null;
+
+  const text = String(value)
+    .replace(" ", "T")
+    .replace("Z", "");
+
+  return new Date(`${text}+05:30`);
+}
+
+function formatEmailTime(value, timeZone) {
+  const date = parseIstDateTime(value);
+
+  if (!date || Number.isNaN(date.getTime())) {
+    return "";
+  }
+
+  return new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    weekday: "short",
+    day: "2-digit",
+    month: "short",
+    year: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+    hour12: true,
+  }).format(date);
+}
+
+
+
 cron.schedule("* * * * *", async () => {
   try {
     console.log("Checking reminders...");
 
     const [rows] = await db.execute(`
       SELECT
-        b.id,
-        b.startTime,
-        b.course,
-        b.labTopic,
+       b.id,
+       b.startTime,
+       b.endTime,
+       b.timeZone,
+       b.course,
+       b.labTopic,
         b.rack,
         u.email,
         u.fullName,
@@ -39,68 +74,107 @@ cron.schedule("* * * * *", async () => {
     console.log("Rows found:", rows.length);
 
     for (const r of rows) {
-      try {
-        const isDataCenter =
-          r.course === "dc-scheduler";
+  try {
+    const isDataCenter =
+      r.course === "dc-scheduler";
 
-        console.log(
-          "Sending reminder to:",
-          r.email
-        );
+    const studentTimeZone =
+      r.timeZone || RACK_TIMEZONE;
 
-        await sendMail({
-          to: r.email,
-          subject: "Lab Starting in 20 Minutes",
-          html: `
-            <h2>Hello ${r.fullName}</h2>
+    const studentStart =
+      formatEmailTime(
+        r.startTime,
+        studentTimeZone
+      );
 
-            <p>Your lab starts in 20 minutes.</p>
+    const studentEnd =
+      formatEmailTime(
+        r.endTime,
+        studentTimeZone
+      );
 
-            <p>
-              <b>Course:</b> ${r.name}
-            </p>
+    const istStart =
+      formatEmailTime(
+        r.startTime,
+        RACK_TIMEZONE
+      );
 
-            <p>
-              <b>${isDataCenter ? "Lab" : "Rack"}:</b>
-              ${
-                isDataCenter
-                  ? (r.labTopic || "Data Center Lab")
-                  : `Rack ${r.rack}`
-              }
-            </p>
+    const istEnd =
+      formatEmailTime(
+        r.endTime,
+        RACK_TIMEZONE
+      );
 
-            <p>
-              <b>Start Time:</b> ${r.startTime}
-            </p>
+    console.log(
+      "Sending reminder to:",
+      r.email
+    );
 
-            <p>
-              <b>Booking ID:</b> ${r.id}
-            </p>
-          `
-        });
+    await sendMail({
+      to: r.email,
+      subject: "Lab Starting in 20 Minutes",
+      html: `
+        <h2>Hello ${r.fullName}</h2>
 
-        await db.execute(
-          `
-          UPDATE bookings
-          SET reminderSent = 1
-          WHERE id = ?
-            AND reminderSent = 0
-          `,
-          [r.id]
-        );
+        <p>Your lab starts in 20 minutes.</p>
 
-        console.log(
-          "Reminder updated:",
-          r.id
-        );
+        <p>
+          <b>Course:</b> ${r.name}
+        </p>
 
-      } catch (mailErr) {
-        console.error(
-          `Reminder failed for booking ${r.id}:`,
-          mailErr.message
-        );
-      }
-    }
+        <p>
+          <b>${isDataCenter ? "Lab" : "Rack"}:</b>
+          ${
+            isDataCenter
+              ? (r.labTopic || "Data Center Lab")
+              : `Rack ${r.rack}`
+          }
+        </p>
+
+        <p>
+          <b>Your Time:</b><br>
+          ${studentStart}<br>
+          to<br>
+          ${studentEnd}<br>
+          <small>${studentTimeZone}</small>
+        </p>
+
+        <p>
+          <b>IST Reference:</b><br>
+          ${istStart}<br>
+          to<br>
+          ${istEnd}<br>
+          <small>Asia/Kolkata</small>
+        </p>
+
+        <p>
+          <b>Booking ID:</b> ${r.id}
+        </p>
+      `
+    });
+
+    await db.execute(
+      `
+      UPDATE bookings
+      SET reminderSent = 1
+      WHERE id = ?
+        AND reminderSent = 0
+      `,
+      [r.id]
+    );
+
+    console.log(
+      "Reminder updated:",
+      r.id
+    );
+
+  } catch (mailErr) {
+    console.error(
+      `Reminder failed for booking ${r.id}:`,
+      mailErr.message
+    );
+  }
+}
 
   } catch (err) {
     console.error(
